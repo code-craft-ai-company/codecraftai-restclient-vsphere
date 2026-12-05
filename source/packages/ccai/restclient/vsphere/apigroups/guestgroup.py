@@ -13,8 +13,10 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
+import ipaddress
 import os
 import time
+import uuid
 
 from http import HTTPStatus
 
@@ -25,8 +27,14 @@ from ccai.errors.raising import raise_for_http_status
 
 from ccai.restclient.vsphere.apigroups.basegroup import BaseGroup
 from ccai.restclient.vsphere.apigroups.customizationrenderers import (
+    CLOUD_CONFIG_TYPE_CLOUDINIT,
     LinuxCloudInitRenderer,
     WindowsSysprepRenderer,
+    build_adapter_mappings,
+    build_adapter_settings,
+    build_global_dns_settings,
+    build_linux_configuration,
+    render_cloudinit_metadata,
 )
 from ccai.restclient.vsphere.apigroups.waiters import (
     VSphereWaitInvalidStateError,
@@ -40,7 +48,11 @@ from ccai.restclient.vsphere.enums.powerstate import PowerState
 from ccai.restclient.vsphere.specs.vmguestcustomization import (
     VmGuestCustomizationSpec,
 )
-from ccai.restclient.vsphere.vspheretaskhandle import VSphereTaskHandle
+from ccai.restclient.vsphere.vspheretaskhandle import (
+    VSphereTaskHandle,
+    handle_for_synchronous_response,
+)
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 IP_FAMILY_IPV4 = "ipv4"
@@ -66,6 +78,13 @@ class GuestGroup(BaseGroup):
     GUEST_NETWORKING_LEAF = "/guest/networking/interfaces"
     GUEST_LOCAL_FILESYSTEM_LEAF = "/guest/local-filesystem"
     GUEST_CUSTOMIZATION_LEAF = "/guest/customization"
+    HARDWARE_ETHERNET_LEAF = "/hardware/ethernet"
+
+    # Name of the global DNS settings field of the CustomizationSpec.  The
+    # published API reference spells it "global_DNS_settings" up to vSphere
+    # 8.0 U3 and "global_dns_settings" from 9.0 on; set this attribute on
+    # the group (client.Guest) for a vCenter that takes the other spelling.
+    GLOBAL_DNS_SETTINGS_FIELD = "global_DNS_settings"
 
     # ------------------------------------------------------------------
     # Tools-ready waiter
@@ -87,9 +106,9 @@ class GuestGroup(BaseGroup):
                 ``"NOT_RUNNING"``, ``"STARTING"``).
         """
         client = self.client
-        leaf = "{}/{}/tools".format(self.BASE_LEAF, vm)
+        leaf = "{}/{}/tools".format(self.BASE_LEAF, self.encode_segment(value=vm))
         url = client.build_url(leaf=leaf)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="GuestGroup.get_tools_state")
@@ -187,9 +206,9 @@ class GuestGroup(BaseGroup):
             :returns: List of NIC dicts as reported by vCenter.
         """
         client = self.client
-        leaf = "{}/{}{}".format(self.BASE_LEAF, vm, self.GUEST_NETWORKING_LEAF)
+        leaf = "{}/{}{}".format(self.BASE_LEAF, self.encode_segment(value=vm), self.GUEST_NETWORKING_LEAF)
         url = client.build_url(leaf=leaf)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(
@@ -317,7 +336,13 @@ class GuestGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Render and apply a :class:`VmGuestCustomizationSpec`.
+            Render a :class:`VmGuestCustomizationSpec` and set it on a VM
+            with ``PUT /api/vcenter/vm/{vm}/guest/customization``.
+
+            vCenter only stores the specification: the customization runs
+            inside the guest the next time the VM is powered on, and the
+            VM has to be powered off when this is called (vCenter answers
+            400 otherwise).
 
             The ``guest_os_family`` controls renderer dispatch.  The
             value is intentionally passed by the caller (rather than
@@ -325,23 +350,44 @@ class GuestGroup(BaseGroup):
             from the inventory-detection step and remains testable
             without a live VM.
 
+            The spec is sent as a vCenter CustomizationSpec
+            (``configuration_spec``, global DNS settings, ``interfaces``):
+
+            - Linux without ``network_configs``: ``cloud_config`` carrying
+              the cloud-init user-data of :class:`LinuxCloudInitRenderer`
+              (hostname, DNS, SSH keys, first-boot commands) and a
+              generated metadata document.  ``interfaces`` is empty:
+              vCenter ignores per-adapter settings for cloud-init data.
+            - Linux with ``network_configs``: ``linux_config`` (fixed
+              hostname, domain taken from the first ``dns_search`` entry),
+              the entries mapped onto ``interfaces`` and DNS onto the
+              global DNS settings.  SSH keys and first-boot commands have
+              no route here and raise.
+            - Windows: ``windows_config.sysprep_xml`` carrying the answer
+              file of :class:`WindowsSysprepRenderer`, ``network_configs``
+              mapped onto ``interfaces`` and the DNS servers set on every
+              adapter as well as globally.
+
+            Where ``interfaces`` is used it has one entry per network
+            adapter of the VM (read with one extra GET), in PCI slot
+            order; an adapter without a ``network_configs`` entry gets
+            DHCP.
+
             :param vm: VM identifier.
             :param spec: Customization spec.
             :param guest_os_family: ``"linux"`` or ``"windows"``.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the apply task.
+            :returns: A completed :class:`VSphereTaskHandle`: the PUT
+                answers 204 with no task, so there is nothing to poll and
+                ``wait`` returns at once.  ``SUCCEEDED`` means vCenter
+                accepted the specification, not that the guest has been
+                customized.
 
             :raises: SemanticError
         """
         family = guest_os_family.lower()
-        if family == "linux":
-            renderer = LinuxCloudInitRenderer()
-            payload_key = "cloud_init_user_data"
-        elif family == "windows":
-            renderer = WindowsSysprepRenderer()
-            payload_key = "sysprep_unattend"
-        else:
+        if family != "linux" and family != "windows":
             err_msg_lines = [
                 "Unsupported guest_os_family for customization.",
                 "GOT: {!r}".format(guest_os_family),
@@ -350,28 +396,100 @@ class GuestGroup(BaseGroup):
             err_msg = os.linesep.join(err_msg_lines)
             raise SemanticError(err_msg)
 
-        rendered = renderer.render(spec=spec)
+        hostname = getattr(spec, "hostname", None)
+        network_configs = getattr(spec, "network_configs", None)
+        has_network_configs = network_configs is not None and len(network_configs) > 0
+
+        # Everything up to the first request only reads the spec, so an
+        # invalid spec raises before any HTTP.
+        uses_interfaces = True
+        windows_dns_servers = None
+        if family == "linux" and not has_network_configs:
+            uses_interfaces = False
+            userdata = LinuxCloudInitRenderer().render(spec=spec)
+            instance_id = "{}-{}".format(hostname, uuid.uuid4().hex)
+            metadata = render_cloudinit_metadata(hostname=hostname, instance_id=instance_id)
+            configuration_spec = {
+                "cloud_config": {
+                    "type": CLOUD_CONFIG_TYPE_CLOUDINIT,
+                    "cloudinit": {"metadata": metadata, "userdata": userdata},
+                },
+            }
+        elif family == "linux":
+            configuration_spec = {"linux_config": build_linux_configuration(spec=spec)}
+        else:
+            # The answer file carries the hostname and the first-logon
+            # commands; network and DNS travel in the CustomizationSpec,
+            # so the renderer is not given them.
+            unattend_spec = VmGuestCustomizationSpec(
+                hostname=hostname,
+                ssh_authorized_keys=getattr(spec, "ssh_authorized_keys", None),
+                run_command_scripts=getattr(spec, "run_command_scripts", None),
+            )
+            sysprep_xml = WindowsSysprepRenderer().render(spec=unattend_spec)
+            configuration_spec = {"windows_config": {"sysprep_xml": sysprep_xml}}
+            windows_dns_servers = getattr(spec, "dns_servers", None)
+
+        adapter_settings = build_adapter_settings(network_configs=network_configs)
+        global_dns_settings = build_global_dns_settings(spec=spec)
+
+        interfaces: List[dict] = []
+        if uses_interfaces:
+            adapter_count = self._count_network_adapters(vm=vm, aspects=aspects)
+            interfaces = build_adapter_mappings(
+                adapter_settings=adapter_settings, adapter_count=adapter_count,
+                windows_dns_servers=windows_dns_servers,
+            )
 
         client = self.client
-        leaf = "{}/{}{}".format(self.BASE_LEAF, vm, self.GUEST_CUSTOMIZATION_LEAF)
+        leaf = "{}/{}{}".format(self.BASE_LEAF, self.encode_segment(value=vm), self.GUEST_CUSTOMIZATION_LEAF)
         url = client.build_url(leaf=leaf)
         body = {
-            "hostname": getattr(spec, "hostname", None),
-            payload_key: rendered,
+            "spec": {
+                "configuration_spec": configuration_spec,
+                self.GLOBAL_DNS_SETTINGS_FIELD: global_dns_settings,
+                "interfaces": interfaces,
+            },
         }
-        session = client.ensure_session(aspects=aspects)
-        resp = session.post(url, json=body, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED, HTTPStatus.NO_CONTENT):
+        session = ReauthenticatingSession(client=client, aspects=aspects)
+        resp = session.put(url, json=body, timeout=aspects.completion_timeout)
+        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
             raise_for_http_status(
                 resp.status_code, resp.content, url,
                 context="GuestGroup.apply_guest_customization_spec",
             )
-        try:
-            response_body = resp.json()
-        except ValueError:
-            response_body = {}
-        task_id = _extract_task_id(payload=response_body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
+        return rtnval
+
+    def _count_network_adapters(
+        self,
+        *,
+        vm: str,
+        aspects: AspectsVSphere,
+    ) -> int:
+        """
+            Count the virtual Ethernet adapters of a VM
+            (``GET /api/vcenter/vm/{vm}/hardware/ethernet``).
+
+            :param vm: VM identifier.
+            :param aspects: Behaviour controls.
+
+            :returns: The number of adapters.
+        """
+        client = self.client
+        leaf = "{}/{}{}".format(self.BASE_LEAF, self.encode_segment(value=vm), self.HARDWARE_ETHERNET_LEAF)
+        url = client.build_url(leaf=leaf)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
+        resp = session.get(url, timeout=aspects.completion_timeout)
+        if resp.status_code != HTTPStatus.OK:
+            raise_for_http_status(
+                resp.status_code, resp.content, url,
+                context="GuestGroup.apply_guest_customization_spec",
+            )
+        body = resp.json()
+        rtnval = 0
+        if isinstance(body, list):
+            rtnval = len(body)
         return rtnval
 
 
@@ -411,51 +529,37 @@ def _extract_ip(
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
+        address = candidate.get("ip_address")
+        if address is None:
+            address = candidate.get("address")
+        if address is None or len(str(address)) == 0:
+            continue
+
+        # The documented IpAddressInfo ({ip_address, prefix_length, origin,
+        # state}) carries no family field, so the family is derived from
+        # the address; an explicit family key is still honoured.
         ip_family = candidate.get("ip_address_family")
         if ip_family is None:
             ip_family = candidate.get("family")
-        if ip_family is None:
+
+        parsed = None
+        try:
+            parsed = ipaddress.ip_address(str(address).split("%", 1)[0])
+        except ValueError:
+            parsed = None
+
+        if ip_family is not None:
+            normalized = str(ip_family).lower()
+        elif parsed is not None:
+            normalized = "ipv{}".format(parsed.version)
+        else:
             continue
-        normalized = str(ip_family).lower()
+
         if "ipv4" in normalized and family == IP_FAMILY_IPV4:
-            address = candidate.get("ip_address")
-            if address is None:
-                address = candidate.get("address")
-            if address is not None and len(str(address)) > 0:
-                rtnval = str(address)
-                return rtnval
+            rtnval = str(address)
+            return rtnval
         if "ipv6" in normalized and family == IP_FAMILY_IPV6:
-            address = candidate.get("ip_address")
-            if address is None:
-                address = candidate.get("address")
-            if address is not None and len(str(address)) > 0:
-                rtnval = str(address)
-                return rtnval
+            rtnval = str(address)
+            return rtnval
 
     return None
-
-
-def _extract_task_id(*, payload) -> str:
-    """
-        Extract a task id from a vCenter response payload.
-
-        :param payload: Decoded JSON body (str or dict).
-
-        :returns: The task identifier string.
-    """
-    if isinstance(payload, str):
-        rtnval = payload
-        return rtnval
-    if isinstance(payload, dict):
-        if "task" in payload:
-            candidate = payload["task"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-        if "value" in payload:
-            candidate = payload["value"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-    rtnval = "" if payload is None else str(payload)
-    return rtnval

@@ -173,36 +173,61 @@ def test_ssh_keys_raises() -> None:
 # ----------------------------------------------------------------------
 
 
+# Decision D36 (MYT-658): the customization is set with the documented
+# PUT /api/vcenter/vm/{vm}/guest/customization carrying
+# {"spec": CustomizationSpec}; vCenter answers 204 and no task, so the
+# returned handle is already complete.
+
+
 def test_apply_linux_returns_task() -> None:
     client = _make_client()
     resp = MagicMock()
-    resp.status_code = HTTPStatus.OK
-    resp.json.return_value = "task-cust-1"
-    client._session.post.return_value = resp
+    resp.status_code = HTTPStatus.NO_CONTENT
+    client._session.put.return_value = resp
 
     spec = VmGuestCustomizationSpec(hostname="vm-1")
     handle = client.Guest.apply_guest_customization_spec(
         vm="vm-1", spec=spec, guest_os_family="linux",
     )
     testbase.assert_true(isinstance(handle, VSphereTaskHandle))
-    body = client._session.post.call_args.kwargs["json"]
-    testbase.assert_true("cloud_init_user_data" in body)
+    testbase.assert_false(client._session.post.called)
+    url_arg = client._session.put.call_args.args[0]
+    testbase.assert_equal(
+        url_arg,
+        "https://vc.example.com/api/vcenter/vm/vm-1/guest/customization",
+    )
+    body = client._session.put.call_args.kwargs["json"]
+    cloud_config = body["spec"]["configuration_spec"]["cloud_config"]
+    testbase.assert_equal(cloud_config["type"], "CLOUDINIT")
+    testbase.assert_true("hostname: vm-1" in cloud_config["cloudinit"]["userdata"])
     return
 
 def test_apply_windows_returns_task() -> None:
     client = _make_client()
+    nics_resp = MagicMock()
+    nics_resp.status_code = HTTPStatus.OK
+    nics_resp.json.return_value = [{"nic": "4000"}]
+    client._session.get.return_value = nics_resp
     resp = MagicMock()
-    resp.status_code = HTTPStatus.OK
-    resp.json.return_value = "task-cust-2"
-    client._session.post.return_value = resp
+    resp.status_code = HTTPStatus.NO_CONTENT
+    client._session.put.return_value = resp
 
     spec = VmGuestCustomizationSpec(hostname="vm-1")
     handle = client.Guest.apply_guest_customization_spec(
         vm="vm-1", spec=spec, guest_os_family="windows",
     )
     testbase.assert_true(isinstance(handle, VSphereTaskHandle))
-    body = client._session.post.call_args.kwargs["json"]
-    testbase.assert_true("sysprep_unattend" in body)
+    testbase.assert_false(client._session.post.called)
+    url_arg = client._session.put.call_args.args[0]
+    testbase.assert_equal(
+        url_arg,
+        "https://vc.example.com/api/vcenter/vm/vm-1/guest/customization",
+    )
+    body = client._session.put.call_args.kwargs["json"]
+    windows_config = body["spec"]["configuration_spec"]["windows_config"]
+    testbase.assert_true(
+        "<ComputerName>vm-1</ComputerName>" in windows_config["sysprep_xml"]
+    )
     return
 
 def test_apply_unknown_family_raises() -> None:

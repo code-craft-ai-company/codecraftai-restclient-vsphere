@@ -31,7 +31,11 @@ from ccai.restclient.vsphere.aspectsvsphere import (
 from ccai.restclient.vsphere.model.library import LibraryItemSummary
 from ccai.restclient.vsphere.specs.contentdeploy import ContentDeploySpec
 from ccai.restclient.vsphere.specs.vmplacement import VmPlacementSpec
-from ccai.restclient.vsphere.vspheretaskhandle import VSphereTaskHandle
+from ccai.restclient.vsphere.vspheretaskhandle import (
+    VSphereTaskHandle,
+    handle_for_synchronous_response,
+)
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class ContentGroup(BaseGroup):
@@ -74,7 +78,7 @@ class ContentGroup(BaseGroup):
         """
         client = self.client
         url = client.build_url(leaf=self.LIBRARY_ITEM_LEAF)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         params = {"library_id": library_id}
         resp = session.get(url, params=params, timeout=aspects.completion_timeout)
 
@@ -94,12 +98,13 @@ class ContentGroup(BaseGroup):
         parsed: List[LibraryItemSummary] = []
         for raw in body:
             if isinstance(raw, str):
-                # Endpoint variant returns bare item-ids; promote each
-                # to a minimal summary so the surface stays uniform.
-                parsed.append(LibraryItemSummary(
-                    item_id=raw, library_id=library_id, name=raw,
-                ))
-                continue
+                # The documented list response is an array of bare item
+                # ids; read each item (GET .../item/{id}) for its name
+                # and type.
+                raw = self._get_item_detail(
+                    item_id=raw, library_id=library_id, session=session,
+                    aspects=aspects,
+                )
             normalised = dict(raw)
             if "item_id" not in normalised:
                 if "id" in normalised:
@@ -120,6 +125,45 @@ class ContentGroup(BaseGroup):
             if tag in tags:
                 filtered.append(item)
         rtnval = filtered
+        return rtnval
+
+    def _get_item_detail(
+        self,
+        *,
+        item_id: str,
+        library_id: str,
+        session: ReauthenticatingSession,
+        aspects: AspectsVSphere,
+    ) -> dict:
+        """
+            Read one library item (``GET /api/content/library/item/{id}``).
+
+            :param item_id: Library item identifier.
+            :param library_id: Library the item was listed from.
+            :param session: The request front of the calling operation.
+            :param aspects: Behaviour controls.
+
+            :returns: The item as a dict carrying at least ``item_id``,
+                ``library_id`` and ``name`` (the id stands in for the
+                name when the answer carries none).
+        """
+        client = self.client
+        leaf = "{}/{}".format(self.LIBRARY_ITEM_LEAF, self.encode_segment(value=item_id))
+        url = client.build_url(leaf=leaf)
+        resp = session.get(url, timeout=aspects.completion_timeout)
+        if resp.status_code != HTTPStatus.OK:
+            raise_for_http_status(
+                resp.status_code, resp.content, url, context="ContentGroup.list_items",
+            )
+        detail = resp.json()
+
+        rtnval = {"item_id": item_id, "library_id": library_id, "name": item_id}
+        if isinstance(detail, dict):
+            for key in ("name", "type", "description", "creation_time"):
+                if detail.get(key) is not None:
+                    rtnval[key] = detail[key]
+            if detail.get("library_id") is not None:
+                rtnval["library_id"] = detail["library_id"]
         return rtnval
 
     def find_item(
@@ -212,10 +256,14 @@ class ContentGroup(BaseGroup):
             :param deploy_spec: :class:`ContentDeploySpec`.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the deployment.
+            :returns: A completed :class:`VSphereTaskHandle` built from
+                the DeploymentResult: ``resource_id`` is the deployed
+                VM id; when ``succeeded`` is false, ``wait`` raises.
         """
         client = self.client
-        leaf = "{}/{}?action=deploy".format(self.LIBRARY_ITEM_DEPLOY_LEAF, item_id)
+        leaf = "{}/{}?action=deploy".format(
+            self.LIBRARY_ITEM_DEPLOY_LEAF, self.encode_segment(value=item_id),
+        )
         url = client.build_url(leaf=leaf)
 
         deployment_target = target.to_dict()
@@ -225,46 +273,12 @@ class ContentGroup(BaseGroup):
             "deployment_spec": deployment_spec,
         }
 
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=body, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
             raise_for_http_status(
                 resp.status_code, resp.content, url,
                 context="ContentGroup.deploy_ovf_item",
             )
-        try:
-            response_body = resp.json()
-        except ValueError:
-            response_body = {}
-        task_id = _extract_task_id(payload=response_body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
-
-
-def _extract_task_id(*, payload) -> str:
-    """
-        Extract a task id from a vCenter response payload.
-
-        :param payload: Decoded JSON body (str or dict).
-
-        :returns: The task identifier string.
-    """
-    if isinstance(payload, str):
-        rtnval = payload
-        return rtnval
-    if isinstance(payload, dict):
-        if "task" in payload:
-            candidate = payload["task"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-        if "value" in payload:
-            candidate = payload["value"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-        if "succeeded" in payload and isinstance(payload.get("resource_id"), str):
-            rtnval = payload["resource_id"]
-            return rtnval
-    rtnval = "" if payload is None else str(payload)
-    return rtnval

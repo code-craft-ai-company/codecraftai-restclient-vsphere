@@ -23,6 +23,7 @@ from ccai.restclient.vsphere.aspectsvsphere import (
     DEFAULT_VSPHERE_ASPECTS,
 )
 from ccai.restclient.vsphere.model.summary import DatacenterSummary
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class DatacenterGroup(BaseGroup):
@@ -48,7 +49,7 @@ class DatacenterGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[id])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.delete(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="DatacenterGroup.delete")
@@ -70,7 +71,7 @@ class DatacenterGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[id])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="DatacenterGroup.get")
@@ -115,7 +116,7 @@ class DatacenterGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url()
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="DatacenterGroup.list")

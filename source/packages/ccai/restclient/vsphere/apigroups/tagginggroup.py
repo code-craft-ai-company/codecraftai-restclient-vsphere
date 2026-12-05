@@ -22,6 +22,7 @@ from ccai.restclient.vsphere.aspectsvsphere import (
     AspectsVSphere,
     DEFAULT_VSPHERE_ASPECTS,
 )
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 _CATEGORY_LEAF = "/api/cis/tagging/category"
@@ -92,8 +93,10 @@ class TaggingGroup(BaseGroup):
         }
         if description is not None:
             spec["description"] = description
-        session = client.ensure_session(aspects=aspects)
-        resp = session.post(url, json={"create_spec": spec}, timeout=aspects.completion_timeout)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
+        # POST /api/cis/tagging/category takes the CreateSpec fields at the
+        # top level (the {"create_spec": ...} envelope is the /rest form).
+        resp = session.post(url, json=spec, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.CREATED):
             raise_for_http_status(resp.status_code, resp.content, url, context="TaggingGroup.ensure_category")
         body = _unwrap(payload=resp.json())
@@ -119,11 +122,15 @@ class TaggingGroup(BaseGroup):
             :returns: ``None``
         """
         client = self.client
+        # POST /api/cis/tagging/tag-association/{tag}?action=attach: the
+        # "id:{tag}" segment is the /rest form (MYT-658).
         url = client.build_url(
-            leaf="{}/id:{}?action=attach".format(_ASSOCIATION_LEAF, tag_id)
+            leaf="{}/{}?action=attach".format(
+                _ASSOCIATION_LEAF, self.encode_segment(value=tag_id),
+            )
         )
         payload = {"object_id": {"type": object_type, "id": object_id}}
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
             raise_for_http_status(resp.status_code, resp.content, url, context="TaggingGroup.attach_tag")
@@ -148,11 +155,15 @@ class TaggingGroup(BaseGroup):
             :returns: ``None``
         """
         client = self.client
+        # POST /api/cis/tagging/tag-association/{tag}?action=detach: the
+        # "id:{tag}" segment is the /rest form (MYT-658).
         url = client.build_url(
-            leaf="{}/id:{}?action=detach".format(_ASSOCIATION_LEAF, tag_id)
+            leaf="{}/{}?action=detach".format(
+                _ASSOCIATION_LEAF, self.encode_segment(value=tag_id),
+            )
         )
         payload = {"object_id": {"type": object_type, "id": object_id}}
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.NO_CONTENT):
             raise_for_http_status(resp.status_code, resp.content, url, context="TaggingGroup.detach_tag")
@@ -174,11 +185,11 @@ class TaggingGroup(BaseGroup):
         """
         client = self.client
         url = client.build_url(
-            leaf="{}/id:{}?action=list-attached-objects".format(
-                _ASSOCIATION_LEAF, tag_id
+            leaf="{}/{}?action=list-attached-objects".format(
+                _ASSOCIATION_LEAF, self.encode_segment(value=tag_id),
             )
         )
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="TaggingGroup.list_attached_objects")
@@ -207,7 +218,7 @@ class TaggingGroup(BaseGroup):
             leaf="{}?action=list-attached-tags".format(_ASSOCIATION_LEAF)
         )
         payload = {"object_id": {"type": object_type, "id": object_id}}
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="TaggingGroup.list_attached_tags")
@@ -232,7 +243,7 @@ class TaggingGroup(BaseGroup):
         """
         client = self.client
         list_url = client.build_url(leaf=_CATEGORY_LEAF)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         list_resp = session.get(list_url, timeout=aspects.completion_timeout)
         if list_resp.status_code != HTTPStatus.OK:
             raise_for_http_status(list_resp.status_code, list_resp.content, list_url, context="TaggingGroup.ensure_category")
@@ -242,7 +253,9 @@ class TaggingGroup(BaseGroup):
         if category_ids is not None:
             for category_id in category_ids:
                 detail_url = client.build_url(
-                    leaf="{}/id:{}".format(_CATEGORY_LEAF, category_id)
+                    leaf="{}/{}".format(
+                        _CATEGORY_LEAF, self.encode_segment(value=category_id),
+                    )
                 )
                 detail_resp = session.get(detail_url, timeout=aspects.completion_timeout)
                 if detail_resp.status_code != HTTPStatus.OK:

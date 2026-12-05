@@ -1,7 +1,7 @@
 """
     Behavioural tests for the API surface added to close the M9
     ``venue-vsphere`` provisioning gaps: NetworkGroup DVS / port-group
-    create+delete, TaggingGroup category + tag-association methods,
+    create+delete (deprecated by D23), TaggingGroup category + tag-association methods,
     VmGroup disk methods, and the ``AspectsVSphere.from_aspects``
     adapter.  HTTP is mocked throughout; no real vCenter is contacted.
 """
@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 from ccai import testbase
 
 from ccai.credentials.basiccredential import BasicCredential
+from ccai.errors.exceptions import SemanticError
 
 from ccai.restclient.vsphere.aspectsvsphere import (
     AspectsVSphere,
@@ -53,44 +54,25 @@ def _resp(*, status, payload=None):
 # ----------------------------------------------------------------------
 
 
-def test_create_distributed_switch_url() -> None:
+# Decision D23 (MYT-658): the DVS and port-group create/delete endpoints
+# are not part of the vSphere Automation REST API; the methods raise a
+# deprecation SemanticError and send nothing.
+
+
+def test_create_distributed_switch_is_deprecated() -> None:
     client, session = _make_client_with_fake_session()
-    session.post.return_value = _resp(status=HTTPStatus.OK, payload="task-dvs-1")
-    client.Network.create_distributed_switch(name="dvs0", datacenter="dc-1")
-    url_arg = session.post.call_args.args[0]
-    testbase.assert_equal(url_arg, "https://vc.example.com/api/vcenter/network/dvs")
+    with testbase.raises(SemanticError) as cm:
+        client.Network.create_distributed_switch(name="dvs0", datacenter="dc-1")
+    testbase.assert_true("/api/vcenter/network/dvs" in str(cm.exception))
+    testbase.assert_false(session.post.called)
     return
 
-def test_create_distributed_switch_returns_task_handle() -> None:
+def test_delete_distributed_switch_is_deprecated() -> None:
     client, session = _make_client_with_fake_session()
-    session.post.return_value = _resp(status=HTTPStatus.OK, payload="task-dvs-1")
-    handle = client.Network.create_distributed_switch(
-        name="dvs0", datacenter="dc-1"
-    )
-    testbase.assert_true(isinstance(handle, VSphereTaskHandle))
-    testbase.assert_equal(handle.task_id(), "task-dvs-1")
-    return
-
-def test_delete_distributed_switch_url() -> None:
-    client, session = _make_client_with_fake_session()
-    session.delete.return_value = _resp(
-        status=HTTPStatus.OK, payload="task-dvs-d"
-    )
-    client.Network.delete_distributed_switch(switch="dvs-99")
-    url_arg = session.delete.call_args.args[0]
-    testbase.assert_equal(
-        url_arg, "https://vc.example.com/api/vcenter/network/dvs/dvs-99"
-    )
-    return
-
-def test_delete_distributed_switch_returns_task_handle() -> None:
-    client, session = _make_client_with_fake_session()
-    session.delete.return_value = _resp(
-        status=HTTPStatus.ACCEPTED, payload="task-dvs-d"
-    )
-    handle = client.Network.delete_distributed_switch(switch="dvs-99")
-    testbase.assert_true(isinstance(handle, VSphereTaskHandle))
-    testbase.assert_equal(handle.task_id(), "task-dvs-d")
+    with testbase.raises(SemanticError) as cm:
+        client.Network.delete_distributed_switch(switch="dvs-99")
+    testbase.assert_true("/api/vcenter/network/dvs" in str(cm.exception))
+    testbase.assert_false(session.delete.called)
     return
 
 def test_list_distributed_switches_parses_summaries() -> None:
@@ -115,47 +97,20 @@ def test_list_distributed_switches_parses_summaries() -> None:
 # ----------------------------------------------------------------------
 
 
-def test_create_port_group_url() -> None:
+def test_create_port_group_is_deprecated() -> None:
     client, session = _make_client_with_fake_session()
-    session.post.return_value = _resp(status=HTTPStatus.OK, payload="task-pg-1")
-    client.Network.create_port_group(name="pg0", vlan_id=42, switch="dvs-1")
-    url_arg = session.post.call_args.args[0]
-    testbase.assert_equal(
-        url_arg, "https://vc.example.com/api/vcenter/network/dvportgroup"
-    )
+    with testbase.raises(SemanticError) as cm:
+        client.Network.create_port_group(name="pg0", vlan_id=42, switch="dvs-1")
+    testbase.assert_true("/api/vcenter/network/dvportgroup" in str(cm.exception))
+    testbase.assert_false(session.post.called)
     return
 
-def test_create_port_group_payload() -> None:
+def test_delete_port_group_is_deprecated() -> None:
     client, session = _make_client_with_fake_session()
-    session.post.return_value = _resp(status=HTTPStatus.OK, payload="task-pg-1")
-    client.Network.create_port_group(name="pg0", vlan_id=42, switch="dvs-1")
-    payload = session.post.call_args.kwargs["json"]
-    testbase.assert_equal(payload["vlan_id"], 42)
-    testbase.assert_equal(payload["switch"], "dvs-1")
-    return
-
-def test_create_port_group_returns_task_handle() -> None:
-    client, session = _make_client_with_fake_session()
-    session.post.return_value = _resp(status=HTTPStatus.OK, payload="task-pg-1")
-    handle = client.Network.create_port_group(
-        name="pg0", vlan_id=42, switch="dvs-1"
-    )
-    testbase.assert_true(isinstance(handle, VSphereTaskHandle))
-    testbase.assert_equal(handle.task_id(), "task-pg-1")
-    return
-
-def test_delete_port_group_url_and_handle() -> None:
-    client, session = _make_client_with_fake_session()
-    session.delete.return_value = _resp(
-        status=HTTPStatus.OK, payload="task-pg-d"
-    )
-    handle = client.Network.delete_port_group(network_id="dvportgroup-7")
-    url_arg = session.delete.call_args.args[0]
-    testbase.assert_equal(
-        url_arg,
-        "https://vc.example.com/api/vcenter/network/dvportgroup/dvportgroup-7",
-    )
-    testbase.assert_true(isinstance(handle, VSphereTaskHandle))
+    with testbase.raises(SemanticError) as cm:
+        client.Network.delete_port_group(network_id="dvportgroup-7")
+    testbase.assert_true("/api/vcenter/network/dvportgroup" in str(cm.exception))
+    testbase.assert_false(session.delete.called)
     return
 
 def test_list_port_groups_scoped_by_switch() -> None:
@@ -239,10 +194,11 @@ def test_attach_tag_url_includes_action() -> None:
         tag_id="tag-1", object_type="VirtualMachine", object_id="vm-9"
     )
     url_arg = session.post.call_args.args[0]
+    # Decision D36 (MYT-658): the documented /api form has no "id:" prefix.
     testbase.assert_equal(
         url_arg,
         "https://vc.example.com/api/cis/tagging/tag-association/"
-        "id:tag-1?action=attach",
+        "tag-1?action=attach",
     )
     return
 
@@ -265,10 +221,11 @@ def test_detach_tag_url_includes_action() -> None:
         tag_id="tag-1", object_type="VirtualMachine", object_id="vm-9"
     )
     url_arg = session.post.call_args.args[0]
+    # Decision D36 (MYT-658): the documented /api form has no "id:" prefix.
     testbase.assert_equal(
         url_arg,
         "https://vc.example.com/api/cis/tagging/tag-association/"
-        "id:tag-1?action=detach",
+        "tag-1?action=detach",
     )
     return
 

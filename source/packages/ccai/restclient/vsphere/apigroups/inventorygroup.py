@@ -19,6 +19,8 @@ import os
 
 from typing import List, Optional
 
+from ccai.errors.exceptions import ConfigurationError
+
 from ccai.restclient.vsphere.apigroups.basegroup import BaseGroup
 from ccai.restclient.vsphere.apigroups.inventoryerrors import (
     VSphereAmbiguousResolutionError,
@@ -242,23 +244,38 @@ class InventoryGroup(BaseGroup):
             test fixtures that do not populate the field) are
             considered.
 
-            :param cluster: Cluster identifier (used only for error
-                context; the candidate filtering is by ``host_loads``
-                or the injected ``candidates`` list).
-            :param host_loads: Optional mapping ``host_id -> dict`` with
+            The vCenter host summary carries no CPU or memory usage, so
+            the loads must come from the caller (decision D23, MYT-457):
+            without ``host_loads``, or without an entry for a connected
+            candidate host, the call raises :class:`ConfigurationError`.
+
+            :param cluster: Cluster identifier; the host listing is
+                scoped to it (``GET /api/vcenter/host?clusters=...``)
+                when ``candidates`` is not supplied.
+            :param host_loads: Mapping ``host_id -> dict`` with
                 ``cpu_usage_percent`` and ``memory_usage_percent``
-                fields.  Tests inject this; missing entries default to
-                ``(0.0, 0.0)``.
+                fields, one entry per candidate host.  Required.
             :param candidates: Optional injected candidate host list.
             :param aspects: Behaviour controls.
 
             :returns: A :class:`HostSummary`.
 
-            :raises: VSphereResourceNotFoundError
+            :raises: ConfigurationError, VSphereResourceNotFoundError
         """
-        records = self._resolve_host_candidates(candidates=candidates, aspects=aspects)
         if host_loads is None:
-            host_loads = {}
+            err_msg_lines = [
+                "InventoryGroup.pick_least_loaded_host requires host_loads.",
+                "CLUSTER: {}".format(cluster),
+                "REASON: the vCenter host summary carries no CPU or memory usage,",
+                "        so the caller must supply each host's load",
+                "        ({host_id: {'cpu_usage_percent': ..., 'memory_usage_percent': ...}}).",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
+        records = self._resolve_host_candidates(
+            cluster=cluster, candidates=candidates, aspects=aspects,
+        )
 
         connected: List[HostSummary] = []
         for record in records:
@@ -274,15 +291,25 @@ class InventoryGroup(BaseGroup):
             err_msg = os.linesep.join(err_msg_lines)
             raise VSphereResourceNotFoundError(err_msg)
 
+        missing_loads = []
+        for record in connected:
+            host_id = getattr(record, "host", None)
+            if host_id is None or host_id not in host_loads:
+                missing_loads.append(host_id)
+        if len(missing_loads) > 0:
+            err_msg_lines = [
+                "InventoryGroup.pick_least_loaded_host has no load data for some hosts.",
+                "CLUSTER: {}".format(cluster),
+                "HOSTS WITHOUT LOADS: {}".format(missing_loads),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg)
+
         def _sort_key(rec: HostSummary):
             host_id = getattr(rec, "host", None)
-            load_entry = host_loads.get(host_id) if host_id is not None else None
-            if load_entry is None:
-                cpu = 0.0
-                mem = 0.0
-            else:
-                cpu = float(load_entry.get("cpu_usage_percent", 0.0))
-                mem = float(load_entry.get("memory_usage_percent", 0.0))
+            load_entry = host_loads[host_id]
+            cpu = float(load_entry.get("cpu_usage_percent", 0.0))
+            mem = float(load_entry.get("memory_usage_percent", 0.0))
             load = (cpu * 0.6) + (mem * 0.4)
             name_val = "" if getattr(rec, "name", None) is None else getattr(rec, "name")
             id_val = "" if host_id is None else host_id
@@ -341,12 +368,14 @@ class InventoryGroup(BaseGroup):
     def _resolve_host_candidates(
         self,
         *,
+        cluster: str,
         candidates: Optional[List[HostSummary]],
         aspects: AspectsVSphere,
     ) -> List[HostSummary]:
         """
             Return the candidate host list.
 
+            :param cluster: Cluster the listing is scoped to.
             :param candidates: Optional injected list.
             :param aspects: Behaviour controls.
 
@@ -355,5 +384,5 @@ class InventoryGroup(BaseGroup):
         if candidates is not None:
             rtnval = list(candidates)
             return rtnval
-        rtnval = self.client.Host.list(aspects=aspects)
+        rtnval = self.client.Host.list(clusters=[cluster], aspects=aspects)
         return rtnval

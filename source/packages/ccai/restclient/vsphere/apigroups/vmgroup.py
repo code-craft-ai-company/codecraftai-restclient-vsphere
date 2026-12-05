@@ -18,9 +18,13 @@ from typing import Callable, List, Optional
 
 from http import HTTPStatus
 
+from ccai.errors.exceptions import SemanticError
 from ccai.errors.raising import raise_for_http_status
 
-from ccai.restclient.vsphere.apigroups.basegroup import BaseGroup
+from ccai.restclient.vsphere.apigroups.basegroup import (
+    BaseGroup,
+    raise_unsupported_operation,
+)
 from ccai.restclient.vsphere.apigroups.waiters import VSphereWaitTimeoutError
 from ccai.restclient.vsphere.aspectsvsphere import (
     AspectsVSphere,
@@ -39,7 +43,36 @@ from ccai.restclient.vsphere.specs.vmcreate import VmCreateSpec
 from ccai.restclient.vsphere.specs.vmclone import VmCloneSpec
 from ccai.restclient.vsphere.specs.vmpoweraction import VmPowerActionSpec
 from ccai.restclient.vsphere.specs.vmsnapshot import VmSnapshotSpec
-from ccai.restclient.vsphere.vspheretaskhandle import VSphereTaskHandle
+from ccai.restclient.vsphere.vspheretaskhandle import (
+    VSphereTaskHandle,
+    handle_for_synchronous_response,
+)
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
+
+
+# VmPowerAction values (and the REST tokens themselves) mapped to the
+# vCenter route and ``action`` token.  Hard power actions are
+# ``POST /api/vcenter/vm/{vm}/power?action=start|stop|suspend|reset``;
+# guest-OS actions are ``POST /api/vcenter/vm/{vm}/guest/power?action=
+# shutdown|reboot|standby`` and need VMware Tools.
+_POWER_ROUTE = ("power",)
+_GUEST_POWER_ROUTE = ("guest", "power")
+
+_POWER_ACTION_MAP = {
+    "POWER_ON": (_POWER_ROUTE, "start"),
+    "POWER_OFF": (_POWER_ROUTE, "stop"),
+    "SUSPEND": (_POWER_ROUTE, "suspend"),
+    "RESET": (_POWER_ROUTE, "reset"),
+    "GUEST_SHUTDOWN": (_GUEST_POWER_ROUTE, "shutdown"),
+    "GUEST_REBOOT": (_GUEST_POWER_ROUTE, "reboot"),
+    "start": (_POWER_ROUTE, "start"),
+    "stop": (_POWER_ROUTE, "stop"),
+    "suspend": (_POWER_ROUTE, "suspend"),
+    "reset": (_POWER_ROUTE, "reset"),
+    "shutdown": (_GUEST_POWER_ROUTE, "shutdown"),
+    "reboot": (_GUEST_POWER_ROUTE, "reboot"),
+    "standby": (_GUEST_POWER_ROUTE, "standby"),
+}
 
 
 class VmGroup(BaseGroup):
@@ -61,18 +94,18 @@ class VmGroup(BaseGroup):
             :param spec: Aggregate VM-create spec.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the creation task.
+            :returns: A completed :class:`VSphereTaskHandle`; vCenter
+                creates the VM before answering and the handle's
+                ``resource_id`` (and ``task_id()``) is the new VM id.
         """
         client = self.client
         url = self.compose_url()
         payload = spec.to_dict()
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.create")
-        body = resp.json()
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
 
     def clone(
@@ -87,18 +120,18 @@ class VmGroup(BaseGroup):
             :param spec: Clone spec.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the clone task.
+            :returns: A completed :class:`VSphereTaskHandle`; vCenter
+                clones the VM before answering and the handle's
+                ``resource_id`` (and ``task_id()``) is the new VM id.
         """
         client = self.client
         url = self.compose_url()
-        payload = spec.to_dict()
-        session = client.ensure_session(aspects=aspects)
+        payload = _clone_request_body(spec=spec)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, params={"action": "clone"}, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.clone")
-        body = resp.json()
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
 
     def delete(
@@ -117,7 +150,7 @@ class VmGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[id])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.delete(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.delete")
@@ -139,7 +172,7 @@ class VmGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[id])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.get")
@@ -202,7 +235,7 @@ class VmGroup(BaseGroup):
 
         sorted_params = self.sort_params(params=params)
 
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, params=sorted_params, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.list")
@@ -234,7 +267,7 @@ class VmGroup(BaseGroup):
         body.update(storage)
         if placement is not None:
             body.update(placement)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=body, params={"action": "register"}, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.register")
@@ -244,33 +277,43 @@ class VmGroup(BaseGroup):
     def relocate(
         self,
         *,
-        path: str,
+        vm_id: str,
+        path: Optional[str] = None,
         disks: Optional[dict] = None,
         placement: Optional[dict] = None,
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> dict:
         """
-            Relocate VM configuration or disks.
+            Relocate a VM (``POST /api/vcenter/vm/{vm}?action=relocate``).
 
-            :param path: New datastore path.
-            :param disks: Optional disk relocation spec.
-            :param placement: Optional placement override.
+            :param vm_id: Identifier of the VM to relocate.
+            :param path: Optional new datastore path (sent as ``path``
+                when given, as before).
+            :param disks: Optional disk relocation map, sent as the
+                RelocateSpec ``disks`` field.
+            :param placement: Optional placement, sent as the
+                RelocateSpec ``placement`` field.
             :param aspects: Behaviour controls.
 
-            :returns: Raw response payload.
+            :returns: Raw response payload, or an empty dict when vCenter
+                answers without a body (204).
         """
         client = self.client
-        url = self.compose_url()
-        body = {"path": path}
+        url = self.compose_url(parts=[vm_id])
+        body = {}
+        if path is not None:
+            body["path"] = path
         if disks is not None:
             body["disks"] = disks
         if placement is not None:
-            body.update(placement)
-        session = client.ensure_session(aspects=aspects)
+            body["placement"] = placement
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=body, params={"action": "relocate"}, timeout=aspects.completion_timeout)
-        if resp.status_code != HTTPStatus.OK:
+        if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.relocate")
-        rtnval = resp.json()
+        rtnval = {}
+        if resp.status_code == HTTPStatus.OK:
+            rtnval = resp.json()
         return rtnval
 
     def unregister(
@@ -280,7 +323,8 @@ class VmGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> None:
         """
-            Unregister a VM from vCenter.
+            Unregister a VM from vCenter
+            (``POST /api/vcenter/vm/{vm}?action=unregister``).
 
             :param vmid: VM identifier.
             :param aspects: Behaviour controls.
@@ -288,11 +332,10 @@ class VmGroup(BaseGroup):
             :returns: ``None``
         """
         client = self.client
-        url = self.compose_url()
-        session = client.ensure_session(aspects=aspects)
+        url = self.compose_url(parts=[vmid])
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(
             url,
-            json={"vm": vmid},
             params={"action": "unregister"},
             timeout=aspects.completion_timeout,
         )
@@ -303,35 +346,60 @@ class VmGroup(BaseGroup):
     def power(
         self,
         *,
-        vmid: str,
+        vmid: Optional[str] = None,
         spec: VmPowerActionSpec,
+        vm_id: Optional[str] = None,
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
             Apply a discrete power action to a VM.
 
+            :class:`VmPowerAction` values map to the vCenter tokens:
+            ``POWER_ON``/``POWER_OFF``/``SUSPEND``/``RESET`` to
+            ``POST /api/vcenter/vm/{vm}/power?action=start|stop|suspend|reset``
+            and ``GUEST_SHUTDOWN``/``GUEST_REBOOT`` to
+            ``POST /api/vcenter/vm/{vm}/guest/power?action=shutdown|reboot``.
+            The REST tokens themselves (and ``standby``) are accepted too.
+
             :param vmid: VM identifier.
             :param spec: A :class:`VmPowerActionSpec`.
+            :param vm_id: VM identifier; alias of ``vmid`` matching the
+                rest of the group.  Pass one of the two.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the operation.
+            :returns: A completed :class:`VSphereTaskHandle` (vCenter
+                applies the action before answering 204).
+
+            :raises: SemanticError
         """
+        target_vm = _resolve_vm_keyword(vmid=vmid, vm_id=vm_id, operation="VmGroup.power")
+
+        action = spec.action
+        if hasattr(action, "value"):
+            action = action.value
+        if action not in _POWER_ACTION_MAP:
+            err_msg_lines = [
+                "VmGroup.power got an unknown power action.",
+                "GOT: {!r}".format(spec.action),
+                "EXPECTED: a VmPowerAction value or one of {}".format(
+                    sorted(key for key in _POWER_ACTION_MAP if key.islower())
+                ),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg)
+        route, token = _POWER_ACTION_MAP[action]
+
         client = self.client
-        url = self.compose_url(parts=[vmid, "power"])
-        session = client.ensure_session(aspects=aspects)
+        url = self.compose_url(parts=[target_vm] + list(route))
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(
             url,
-            params={"action": spec.action},
+            params={"action": token},
             timeout=aspects.completion_timeout,
         )
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.power")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
 
     def get_power_state(
@@ -350,7 +418,7 @@ class VmGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[vm, "power"])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.get_power_state")
@@ -471,7 +539,8 @@ class VmGroup(BaseGroup):
             :param size_gb: Disk capacity in gigabytes.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the attach task.
+            :returns: A completed :class:`VSphereTaskHandle` whose
+                ``resource_id`` (and ``task_id()``) is the new disk id.
         """
         client = self.client
         url = self.compose_url(parts=[vm_id, "hardware", "disk"])
@@ -486,16 +555,11 @@ class VmGroup(BaseGroup):
                 "datastore": datastore_id,
             },
         }
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.attach_disk")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
 
     def detach_disk(
@@ -512,20 +576,15 @@ class VmGroup(BaseGroup):
             :param disk_id: Virtual disk identifier.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the detach task.
+            :returns: A completed :class:`VSphereTaskHandle`.
         """
         client = self.client
         url = self.compose_url(parts=[vm_id, "hardware", "disk", disk_id])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.delete(url, timeout=aspects.completion_timeout)
         if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.detach_disk")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
+        rtnval = handle_for_synchronous_response(client=client, resp=resp)
         return rtnval
 
     def list_disks(
@@ -544,7 +603,7 @@ class VmGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[vm_id, "hardware", "disk"])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.list_disks")
@@ -560,51 +619,77 @@ class VmGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Take a snapshot of a VM.
+            Deprecated: the vSphere Automation REST API has no VM
+            snapshot operation (``POST /api/vcenter/vm/{vm}/snapshot``
+            does not exist), so this method always raises.
 
             :param vmid: VM identifier.
             :param spec: A :class:`VmSnapshotSpec`.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the snapshot task.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = self.compose_url(parts=[vmid, "snapshot"])
-        payload = spec.to_dict()
-        session = client.ensure_session(aspects=aspects)
-        resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
-            raise_for_http_status(resp.status_code, resp.content, url, context="VmGroup.snapshot_create")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
-        return rtnval
+        _ = (vmid, spec, aspects)
+        raise_unsupported_operation(
+            operation="VmGroup.snapshot_create",
+            endpoint="POST /api/vcenter/vm/{vm}/snapshot",
+            remedy="take snapshots through the vSphere Web Services (SOAP) API, "
+                   "e.g. VirtualMachine.CreateSnapshot_Task via pyVmomi.",
+        )
+        return None
 
 
-def _extract_task_id(*, payload) -> str:
+def _resolve_vm_keyword(*, vmid: Optional[str], vm_id: Optional[str], operation: str) -> str:
     """
-        Extract a task id from a vCenter response payload.
+        Resolve the VM identifier passed as ``vmid`` or its alias ``vm_id``.
 
-        :param payload: The decoded JSON body (str or dict).
+        :param vmid: Value of the ``vmid`` keyword.
+        :param vm_id: Value of the ``vm_id`` keyword.
+        :param operation: Operation name for error reporting.
 
-        :returns: The task identifier string.
+        :returns: The VM identifier.
+
+        :raises: SemanticError when neither or two different values are given.
     """
-    if isinstance(payload, str):
-        rtnval = payload
-        return rtnval
-    if isinstance(payload, dict):
-        if "task" in payload:
-            candidate = payload["task"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-        if "value" in payload:
-            candidate = payload["value"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-    rtnval = "" if payload is None else str(payload)
+    if vmid is not None and vm_id is not None and vmid != vm_id:
+        err_msg_lines = [
+            "{} got different values for vmid and vm_id.".format(operation),
+            "VMID: {!r}".format(vmid),
+            "VM_ID: {!r}".format(vm_id),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise SemanticError(err_msg)
+
+    rtnval = vmid if vmid is not None else vm_id
+    if rtnval is None:
+        err_msg = "{} requires the VM identifier (vm_id= or vmid=).".format(operation)
+        raise SemanticError(err_msg)
+    return rtnval
+
+
+def _clone_request_body(*, spec: VmCloneSpec) -> dict:
+    """
+        Map a :class:`VmCloneSpec` to the documented clone body of
+        ``POST /api/vcenter/vm?action=clone`` (``source``, ``name``,
+        ``placement``, ``power_on``, ``guest_customization_spec``).
+
+        :param spec: The clone spec.
+
+        :returns: The request body.
+    """
+    rtnval = {
+        "source": spec.source_vm_id,
+        "name": spec.target_name,
+    }
+    placement = getattr(spec, "placement", None)
+    if placement is not None:
+        rtnval["placement"] = placement
+    power_on = getattr(spec, "power_on_after", None)
+    if power_on is not None:
+        rtnval["power_on"] = power_on
+    customization_ref = getattr(spec, "customization_spec_ref", None)
+    if customization_ref is not None:
+        rtnval["guest_customization_spec"] = {"name": customization_ref}
     return rtnval

@@ -105,22 +105,47 @@ class BaseGroup(RestApiGroup):
             inspect raw URLs.
 
             :param parts: Optional list of additional path segments
-                to append after BASE_LEAF.
+                to append after BASE_LEAF.  Each part is one segment and
+                is percent-encoded, so an identifier containing ``/``,
+                ``?``, ``#``, ``%`` or spaces cannot leave its segment.
             :param params: Optional dict of query parameters (forwarded
                 to callers; not embedded into the URL string here).
 
             :returns: The absolute URL composed against the client.
+
+            :raises: SemanticError, ValueError (a part that is ``.`` or
+                ``..``)
         """
         _ = params
         client = self.client
         if parts is None or len(parts) == 0:
             leaf = self.BASE_LEAF
         else:
-            leaf = self.build_leaf(parts=parts)
+            encoded_parts = []
+            for part in parts:
+                # Non-string and empty parts are rejected by build_leaf.
+                if isinstance(part, str) and len(part) > 0:
+                    part = self.encode_segment(value=part)
+                encoded_parts.append(part)
+            leaf = self.build_leaf(parts=encoded_parts)
             if not leaf.startswith("/"):
                 leaf = "/" + leaf
 
         rtnval = client.build_url(leaf=leaf)
+        return rtnval
+
+    def encode_segment(self, *, value: str) -> str:
+        """
+            Percent-encode one identifier for use as a single URL path
+            segment, using :meth:`RestApiGroup.format_leaf`.
+
+            :param value: The identifier.
+
+            :returns: The encoded segment.
+
+            :raises: ValueError when the value is empty, ``.`` or ``..``.
+        """
+        rtnval = self.format_leaf("{value}", path_params={"value": value})
         return rtnval
 
     def sort_params(self, *, params) -> dict:
@@ -137,3 +162,28 @@ class BaseGroup(RestApiGroup):
         for key in sorted(params.keys()):
             rtnval[key] = params[key]
         return rtnval
+
+
+def raise_unsupported_operation(*, operation: str, endpoint: str, remedy: str) -> None:
+    """
+        Raise the deprecation error of an operation whose endpoint is not
+        part of the vSphere Automation REST API, so calling it can never
+        succeed against a real vCenter (decision D23, MYT-658).  The method
+        stays importable for compatibility; reimplementation through a
+        supported route is a follow-up.
+
+        :param operation: ``Group.method`` name of the operation.
+        :param endpoint: The non-existent endpoint the operation used.
+        :param remedy: The supported alternative to use instead.
+
+        :returns: Never returns.
+
+        :raises: SemanticError
+    """
+    err_msg_lines = [
+        "{} is deprecated and not supported.".format(operation),
+        "ENDPOINT: {} is not part of the vSphere Automation REST API.".format(endpoint),
+        "REMEDY: {}".format(remedy),
+    ]
+    err_msg = os.linesep.join(err_msg_lines)
+    raise SemanticError(err_msg)
