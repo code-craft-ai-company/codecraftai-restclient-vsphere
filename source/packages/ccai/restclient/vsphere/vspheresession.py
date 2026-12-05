@@ -15,11 +15,17 @@ __credits__ = []
 import os
 
 from http import HTTPStatus
+from typing import Optional
 
 from requests import Session, Response
 
 from ccai.credentials.basiccredential import BasicCredential
 from ccai.errors.exceptions import HttpForbiddenError
+
+from ccai.restclient.vsphere.aspectsvsphere import (
+    AspectsVSphere,
+    DEFAULT_VSPHERE_ASPECTS,
+)
 
 
 AUTH_HEADER = "vmware-api-session-id"
@@ -32,6 +38,7 @@ def mint_session_token(
     base_url: str,
     credential: BasicCredential,
     verify_certificate: bool,
+    aspects: Optional[AspectsVSphere] = None,
 ) -> str:
     """
         POST credentials to the vSphere session endpoint and return the
@@ -41,18 +48,26 @@ def mint_session_token(
         :param base_url: The host URL (e.g. ``https://vc.example.com``).
         :param credential: Username / password credential.
         :param verify_certificate: TLS verification flag.
+        :param aspects: Behaviour controls; ``connection_timeout`` and
+            ``inactivity_timeout`` bound the POST.  Defaults to
+            ``DEFAULT_VSPHERE_ASPECTS``.
 
         :returns: The minted session id (the ``value`` field of the
             response).
 
         :raises: HttpForbiddenError
     """
+    if aspects is None:
+        aspects = DEFAULT_VSPHERE_ASPECTS
+
     auth_url = "{}{}".format(base_url.rstrip("/"), AUTH_LEAF)
+    auth_timeouts = (aspects.connection_timeout, aspects.inactivity_timeout)
 
     resp: Response = session.post(
         auth_url,
         auth=(credential.username, credential.password),
         verify=verify_certificate,
+        timeout=auth_timeouts,
     )
 
     status_code = resp.status_code
@@ -93,3 +108,4 @@ def apply_session_token(*, session: Session, token: str) -> None:
     """
     session.headers[AUTH_HEADER] = token
     return None
+

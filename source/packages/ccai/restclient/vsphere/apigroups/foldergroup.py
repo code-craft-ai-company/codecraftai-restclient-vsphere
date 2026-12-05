@@ -26,6 +26,7 @@ from ccai.restclient.vsphere.model.summary import (
     DatacenterSummary,
     FolderSummary,
 )
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class FolderGroup(BaseGroup):
@@ -68,7 +69,7 @@ class FolderGroup(BaseGroup):
 
         sorted_params = self.sort_params(params=params)
 
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, params=sorted_params, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="FolderGroup.list")

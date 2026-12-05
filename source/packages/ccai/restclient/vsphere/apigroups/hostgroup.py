@@ -11,7 +11,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import List
+from typing import List, Optional
 
 from http import HTTPStatus
 
@@ -23,6 +23,7 @@ from ccai.restclient.vsphere.aspectsvsphere import (
     DEFAULT_VSPHERE_ASPECTS,
 )
 from ccai.restclient.vsphere.model.summary import HostSummary
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class HostGroup(BaseGroup):
@@ -48,7 +49,7 @@ class HostGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[host])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, params={"action": "connect"}, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="HostGroup.connect")
@@ -70,7 +71,7 @@ class HostGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[host])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.delete(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="HostGroup.delete")
@@ -92,7 +93,7 @@ class HostGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[host])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, params={"action": "disconnect"}, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK and resp.status_code != HTTPStatus.NO_CONTENT:
             raise_for_http_status(resp.status_code, resp.content, url, context="HostGroup.disconnect")
@@ -101,19 +102,31 @@ class HostGroup(BaseGroup):
     def list(
         self,
         *,
+        clusters: Optional[List[str]] = None,
+        connection_states: Optional[List[str]] = None,
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> List[HostSummary]:
         """
             List hosts known to vCenter.
 
+            :param clusters: Optional cluster identifiers; only hosts in
+                these clusters are listed (``clusters`` filter).
+            :param connection_states: Optional connection states, e.g.
+                ``["CONNECTED"]`` (``connection_states`` filter).
             :param aspects: Behaviour controls.
 
             :returns: List of :class:`HostSummary`.
         """
         client = self.client
         url = self.compose_url()
-        session = client.ensure_session(aspects=aspects)
-        resp = session.get(url, timeout=aspects.completion_timeout)
+        params = {}
+        if clusters is not None:
+            params["clusters"] = list(clusters)
+        if connection_states is not None:
+            params["connection_states"] = list(connection_states)
+        sorted_params = self.sort_params(params=params)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
+        resp = session.get(url, params=sorted_params, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="HostGroup.list")
         body = resp.json()

@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-restclient-vsphere"
-version = "1.2.1"
+version = "1.3.0"
 description = "Code Craft AI - vSphere REST Client Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -21,7 +21,7 @@ dependencies = [
     "requests>=2.32.5,<3.0.0",
     "codecraftai-foundations>=1.0.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
-    "codecraftai-restclient-base>=1.0.0,<2.0.0",
+    "codecraftai-restclient-base>=1.3.0,<2.0.0",
     "codecraftai-testbase>=1.0.0,<2.0.0",
 ]
 

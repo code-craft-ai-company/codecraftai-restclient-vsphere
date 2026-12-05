@@ -171,13 +171,18 @@ class VSphereClient(RestClientBase):
 
     AUTH_LEAF = AUTH_LEAF
 
-    # vSphere lab environments commonly use self-signed certs.  The
-    # caller can override this per-instance, but the default mirrors
-    # the legacy agent's posture.
-    VERIFY_CERTIFICATE = False
+    # TLS certificates are verified by default.  vSphere lab environments
+    # commonly use self-signed certificates; pass
+    # ``verify_certificate=False`` to opt out per instance.
+    VERIFY_CERTIFICATE = True
 
     # Re-authenticate transparently when the session is rejected.
     AUTHENTICATION_FAILURES = (HttpForbiddenError, HttpUnAuthorizedError)
+
+    # vCenter answers 401 for an expired or invalid session; 403 means the
+    # session lacks a privilege, which a new session does not fix, so a
+    # forbidden call is not sent twice.
+    AUTHENTICATION_FAILURE_STATUSES = (HTTPStatus.UNAUTHORIZED,)
 
     def __init__(
         self,
@@ -199,7 +204,9 @@ class VSphereClient(RestClientBase):
             :param port: Optional non-default port.
             :param scheme: URL scheme, default ``https``.
             :param headers: Optional default headers.
-            :param verify_certificate: Override TLS verification.
+            :param verify_certificate: Override TLS verification
+                (verified by default; ``False`` for self-signed lab
+                vCenters).
             :param aspects: Default :class:`AspectsVSphere` instance.
 
             :returns: ``None``
@@ -225,6 +232,8 @@ class VSphereClient(RestClientBase):
             aspects=aspects,
         )
 
+        self._port = port
+        self._scheme = scheme
         self._filter_state = VSphereFilterState()
         self._group_cache: Dict[str, Any] = {}
         self._auth_lock = threading.Lock()
@@ -330,6 +339,7 @@ class VSphereClient(RestClientBase):
                 base_url=self._host_url,
                 credential=self._credential,
                 verify_certificate=self._verify_certificate,
+                aspects=self._aspects,
             )
             apply_session_token(session=session, token=token)
 
@@ -353,6 +363,19 @@ class VSphereClient(RestClientBase):
             self.authenticate()
         rtnval = self._session
         return rtnval
+
+    def discard_session(self) -> None:
+        """
+            Drops the current session and token so the next call mints a
+            new one.  Used when vCenter rejects the session (expired or
+            revoked).
+
+            :returns: ``None``
+        """
+        with self._auth_lock:
+            self._session = None
+            self._auth_token = None
+        return None
 
     @property
     def auth_token(self) -> Optional[str]:

@@ -197,9 +197,11 @@ def test_pick_least_loaded_host_tie_break_by_name_then_id() -> None:
         HostSummary(name="h-a", host="h-4"),
         HostSummary(name="h-a", host="h-3"),
     ]
-    # All loads equal (missing entries default to 0).
+    # All loads equal; D23 (MYT-457): the caller supplies every host's load.
+    equal_load = {"cpu_usage_percent": 0.0, "memory_usage_percent": 0.0}
+    host_loads = {cand.host: equal_load for cand in cands}
     result = client.Inventory.pick_least_loaded_host(
-        cluster="cluster-1", host_loads={}, candidates=cands,
+        cluster="cluster-1", host_loads=host_loads, candidates=cands,
     )
     testbase.assert_equal(result.host, "h-3")
     return
@@ -282,8 +284,11 @@ def test_find_datastore_tie_breaker_totality(pairs) -> None:
 def test_pick_host_tie_breaker_totality(pairs) -> None:
     client = _make_client()
     cands = [_host(name=n, identifier=i) for (n, i) in pairs]
+    # All loads equal; D23 (MYT-457): the caller supplies every host's load.
+    equal_load = {"cpu_usage_percent": 0.0, "memory_usage_percent": 0.0}
+    host_loads = {cand.host: equal_load for cand in cands}
     result = client.Inventory.pick_least_loaded_host(
-        cluster="c", host_loads={}, candidates=cands,
+        cluster="c", host_loads=host_loads, candidates=cands,
     )
     expected = sorted(cands, key=lambda r: (r.name, r.host))[0]
     testbase.assert_equal(result.name, expected.name)

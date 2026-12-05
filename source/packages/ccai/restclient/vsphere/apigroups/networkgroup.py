@@ -17,7 +17,10 @@ from http import HTTPStatus
 
 from ccai.errors.raising import raise_for_http_status
 
-from ccai.restclient.vsphere.apigroups.basegroup import BaseGroup
+from ccai.restclient.vsphere.apigroups.basegroup import (
+    BaseGroup,
+    raise_unsupported_operation,
+)
 from ccai.restclient.vsphere.aspectsvsphere import (
     AspectsVSphere,
     DEFAULT_VSPHERE_ASPECTS,
@@ -27,36 +30,17 @@ from ccai.restclient.vsphere.model.network import (
     NetworkSummary,
 )
 from ccai.restclient.vsphere.vspheretaskhandle import VSphereTaskHandle
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 _DVS_LEAF = "/api/vcenter/network/dvs"
 _PORTGROUP_LEAF = "/api/vcenter/network/dvportgroup"
 
-
-def _extract_task_id(*, payload) -> str:
-    """
-        Extract a task id from a vCenter response payload.
-
-        :param payload: The decoded JSON body (str or dict).
-
-        :returns: The task identifier string.
-    """
-    if isinstance(payload, str):
-        rtnval = payload
-        return rtnval
-    if isinstance(payload, dict):
-        if "task" in payload:
-            candidate = payload["task"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-        if "value" in payload:
-            candidate = payload["value"]
-            if isinstance(candidate, str):
-                rtnval = candidate
-                return rtnval
-    rtnval = "" if payload is None else str(payload)
-    return rtnval
+_DVS_REMEDY = (
+    "manage distributed switches and port groups through the vSphere Web "
+    "Services (SOAP) API, e.g. Folder.CreateDVS_Task / "
+    "DistributedVirtualSwitch.AddDVPortgroup_Task / Destroy_Task via pyVmomi."
+)
 
 
 class NetworkGroup(BaseGroup):
@@ -64,10 +48,10 @@ class NetworkGroup(BaseGroup):
         Operations on vSphere networks (``/api/vcenter/network``).
 
         Covers plain network enumeration plus the Distributed Virtual
-        Switch (DVS) and distributed port group create / delete surface
-        the cloud-provisioning venue depends on.  Every create / delete
-        operation is asynchronous on vCenter and therefore returns a
-        :class:`VSphereTaskHandle`.
+        Switch (DVS) and distributed port group surface.  The DVS and
+        port group create / delete operations used endpoints that do not
+        exist in the vSphere Automation REST API; they are deprecated and
+        raise :class:`SemanticError` (decision D23, MYT-658).
     """
 
     BASE_LEAF = "/api/vcenter/network"
@@ -86,7 +70,7 @@ class NetworkGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url()
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.list")
@@ -107,31 +91,26 @@ class NetworkGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Create a Distributed Virtual Switch.
+            Deprecated: ``POST /api/vcenter/network/dvs`` is not
+            part of the vSphere Automation REST API, so this method
+            always raises (decision D23, MYT-658).
 
             :param name: Display name of the new switch.
             :param datacenter: Datacenter identifier the switch lives in.
             :param version: Optional DVS version string.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the create task.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = client.build_url(leaf=_DVS_LEAF)
-        payload = {"name": name, "datacenter": datacenter}
-        if version is not None:
-            payload["version"] = version
-        session = client.ensure_session(aspects=aspects)
-        resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
-            raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.create_distributed_switch")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
-        return rtnval
+        _ = (name, datacenter, version, aspects)
+        raise_unsupported_operation(
+            operation="NetworkGroup.create_distributed_switch",
+            endpoint="POST /api/vcenter/network/dvs",
+            remedy=_DVS_REMEDY,
+        )
+        return None
 
     def delete_distributed_switch(
         self,
@@ -140,26 +119,24 @@ class NetworkGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Delete a Distributed Virtual Switch.
+            Deprecated: ``DELETE /api/vcenter/network/dvs/{switch}`` is not
+            part of the vSphere Automation REST API, so this method
+            always raises (decision D23, MYT-658).
 
             :param switch: Distributed switch identifier.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the delete task.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = client.build_url(leaf="{}/{}".format(_DVS_LEAF, switch))
-        session = client.ensure_session(aspects=aspects)
-        resp = session.delete(url, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
-            raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.delete_distributed_switch")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
-        return rtnval
+        _ = (switch, aspects)
+        raise_unsupported_operation(
+            operation="NetworkGroup.delete_distributed_switch",
+            endpoint="DELETE /api/vcenter/network/dvs/{switch}",
+            remedy=_DVS_REMEDY,
+        )
+        return None
 
     def list_distributed_switches(
         self,
@@ -175,7 +152,7 @@ class NetworkGroup(BaseGroup):
         """
         client = self.client
         url = client.build_url(leaf=_DVS_LEAF)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.list_distributed_switches")
@@ -196,29 +173,26 @@ class NetworkGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Create a distributed port group on the named switch.
+            Deprecated: ``POST /api/vcenter/network/dvportgroup`` is not
+            part of the vSphere Automation REST API, so this method
+            always raises (decision D23, MYT-658).
 
             :param name: Port group display name.
             :param vlan_id: VLAN id assigned to the port group.
             :param switch: Owning distributed virtual switch identifier.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the create task.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = client.build_url(leaf=_PORTGROUP_LEAF)
-        payload = {"name": name, "vlan_id": vlan_id, "switch": switch}
-        session = client.ensure_session(aspects=aspects)
-        resp = session.post(url, json=payload, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.CREATED):
-            raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.create_port_group")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
-        return rtnval
+        _ = (name, vlan_id, switch, aspects)
+        raise_unsupported_operation(
+            operation="NetworkGroup.create_port_group",
+            endpoint="POST /api/vcenter/network/dvportgroup",
+            remedy=_DVS_REMEDY,
+        )
+        return None
 
     def delete_port_group(
         self,
@@ -227,26 +201,24 @@ class NetworkGroup(BaseGroup):
         aspects: AspectsVSphere = DEFAULT_VSPHERE_ASPECTS,
     ) -> VSphereTaskHandle:
         """
-            Delete a distributed port group.
+            Deprecated: ``DELETE /api/vcenter/network/dvportgroup/{network}`` is not
+            part of the vSphere Automation REST API, so this method
+            always raises (decision D23, MYT-658).
 
             :param network_id: Port group identifier.
             :param aspects: Behaviour controls.
 
-            :returns: A :class:`VSphereTaskHandle` for the delete task.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = client.build_url(leaf="{}/{}".format(_PORTGROUP_LEAF, network_id))
-        session = client.ensure_session(aspects=aspects)
-        resp = session.delete(url, timeout=aspects.completion_timeout)
-        if resp.status_code not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
-            raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.delete_port_group")
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
-        task_id = _extract_task_id(payload=body)
-        rtnval = VSphereTaskHandle(task_id=task_id, client=client)
-        return rtnval
+        _ = (network_id, aspects)
+        raise_unsupported_operation(
+            operation="NetworkGroup.delete_port_group",
+            endpoint="DELETE /api/vcenter/network/dvportgroup/{network}",
+            remedy=_DVS_REMEDY,
+        )
+        return None
 
     def list_port_groups(
         self,
@@ -268,7 +240,7 @@ class NetworkGroup(BaseGroup):
         if switch is not None:
             params["switches"] = [switch]
         sorted_params = self.sort_params(params=params)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, params=sorted_params, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="NetworkGroup.list_port_groups")

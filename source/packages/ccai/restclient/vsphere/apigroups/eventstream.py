@@ -123,13 +123,17 @@ class EventStream:
 
             raw_batch = self._fetcher(self._last_seen, self._filter)
 
-            if raw_batch is None or len(raw_batch) == 0:
+            added = 0
+            if raw_batch is not None and len(raw_batch) > 0:
+                added = self._ingest_batch(batch=raw_batch)
+
+            # Sleep whenever a poll round produced nothing to yield,
+            # including a batch the filter rejected entirely.
+            if added == 0:
                 if self._closed:
                     raise StopIteration
                 self._sleeper(self._poll_interval)
                 continue
-
-            self._ingest_batch(batch=raw_batch)
 
     def close(self) -> None:
         """
@@ -141,20 +145,28 @@ class EventStream:
         self._closed = True
         return None
 
-    def _ingest_batch(self, *, batch: List[dict]) -> None:
+    def _ingest_batch(self, *, batch: List[dict]) -> int:
         """
             Convert raw event dicts to :class:`EventRecord`, apply
             client-side filtering, and append to the buffer (enforcing
             the buffer limit).
 
+            The ``last_seen`` cursor advances past every record of the
+            batch, including those the filter rejects, so the next poll
+            does not fetch them again.
+
             :param batch: Raw event dicts from the fetcher.
 
-            :returns: ``None``
+            :returns: The number of records appended to the buffer.
         """
+        added = 0
         for raw in batch:
             if not isinstance(raw, dict):
                 continue
             record = EventRecord.from_dict(raw)
+            rec_id = getattr(record, "id", None)
+            if rec_id is not None:
+                self._last_seen = rec_id
             if not _filter_matches(record=record, filter=self._filter):
                 continue
             if len(self._buffer) >= self._buffer_limit:
@@ -166,10 +178,8 @@ class EventStream:
                     getattr(dropped, "type", "?"),
                 )
             self._buffer.append(record)
-            rec_id = getattr(record, "id", None)
-            if rec_id is not None:
-                self._last_seen = rec_id
-        return None
+            added = added + 1
+        return added
 
 
 def _filter_matches(*, record: EventRecord, filter: EventFilter) -> bool:

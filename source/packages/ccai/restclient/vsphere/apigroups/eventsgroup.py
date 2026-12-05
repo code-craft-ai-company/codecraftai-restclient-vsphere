@@ -12,12 +12,12 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from http import HTTPStatus
 from typing import Callable, List, Optional
 
-from ccai.errors.raising import raise_for_http_status
-
-from ccai.restclient.vsphere.apigroups.basegroup import BaseGroup
+from ccai.restclient.vsphere.apigroups.basegroup import (
+    BaseGroup,
+    raise_unsupported_operation,
+)
 from ccai.restclient.vsphere.apigroups.eventstream import (
     DEFAULT_EVENT_BUFFER_LIMIT,
     EventStream,
@@ -52,9 +52,11 @@ class EventsGroup(BaseGroup):
             Return an iterator that yields :class:`EventRecord` entries
             matching ``filter`` as they arrive from vCenter.
 
-            ``fetcher`` is the injection seam used by tests to drive
-            scripted batches.  When omitted, the default fetcher issues
-            a long-poll GET against the vCenter events endpoint.
+            ``fetcher`` supplies the event batches.  The former default
+            fetcher polled ``/api/cis/tasks/events``, which is not part of
+            the vSphere Automation REST API (it is read as a task id), so
+            omitting ``fetcher`` is deprecated and raises
+            :class:`SemanticError` (decision D23, MYT-658).
 
             :param filter: :class:`EventFilter` to apply.
             :param aspects: Behaviour controls.
@@ -63,19 +65,11 @@ class EventsGroup(BaseGroup):
             :param sleeper: Optional override for ``time.sleep``.
 
             :returns: An :class:`EventStream`.
+
+            :raises: SemanticError when ``fetcher`` is omitted.
         """
         if fetcher is None:
-            def _default_fetcher(
-                last_seen: Optional[str],
-                active_filter: EventFilter,
-            ) -> List[dict]:
-                inner_rtnval = self._fetch_events(
-                    last_seen=last_seen,
-                    active_filter=active_filter,
-                    aspects=aspects,
-                )
-                return inner_rtnval
-            fetcher = _default_fetcher
+            self._fetch_events(last_seen=None, active_filter=filter, aspects=aspects)
 
         rtnval = EventStream(
             fetcher=fetcher,
@@ -95,29 +89,24 @@ class EventsGroup(BaseGroup):
         aspects: AspectsVSphere,
     ) -> List[dict]:
         """
-            Default fetcher — issues a single GET to the events leaf.
+            Deprecated default fetcher: ``GET /api/cis/tasks/events`` is
+            not part of the vSphere Automation REST API, so this method
+            always raises.
 
-            :param last_seen: The id of the last event observed (used as
-                a server-side cursor when supplied).
+            :param last_seen: The id of the last event observed.
             :param active_filter: The active :class:`EventFilter`.
             :param aspects: Behaviour controls.
 
-            :returns: List of raw event dicts.
+            :returns: Never returns.
+
+            :raises: SemanticError
         """
-        client = self.client
-        url = client.build_url(leaf=self.BASE_LEAF)
-        params = {}
-        if last_seen is not None:
-            params["after"] = last_seen
-        session = client.ensure_session(aspects=aspects)
-        resp = session.get(url, params=params, timeout=aspects.completion_timeout)
-        if resp.status_code != HTTPStatus.OK:
-            raise_for_http_status(
-                resp.status_code, resp.content, url, context="EventsGroup._fetch_events",
-            )
-        body = resp.json()
-        if isinstance(body, list):
-            rtnval = body
-        else:
-            rtnval = []
-        return rtnval
+        _ = (last_seen, active_filter, aspects)
+        raise_unsupported_operation(
+            operation="EventsGroup.stream (default fetcher)",
+            endpoint="GET " + self.BASE_LEAF,
+            remedy="pass a fetcher(last_seen, filter) that reads events from a "
+                   "supported source, e.g. the vSphere Web Services (SOAP) "
+                   "EventManager via pyVmomi.",
+        )
+        return None

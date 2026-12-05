@@ -20,6 +20,7 @@ from ccai.restclient.vsphere.aspectsvsphere import (
     AspectsVSphere,
     DEFAULT_VSPHERE_ASPECTS,
 )
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class IsoGroup(BaseGroup):
@@ -48,7 +49,7 @@ class IsoGroup(BaseGroup):
         client = self.client
         url = self.compose_url()
         body = {"vm": vm, "library_item": library_item}
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=body, params={"action": "mount"}, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="IsoGroup.mount")
@@ -74,7 +75,7 @@ class IsoGroup(BaseGroup):
         client = self.client
         url = self.compose_url()
         body = {"vm": vm, "cdrom": cdrom}
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.post(url, json=body, params={"action": "unmount"}, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="IsoGroup.unmount")

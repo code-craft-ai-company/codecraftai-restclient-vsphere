@@ -26,6 +26,7 @@ from ccai.restclient.vsphere.model.datastore import (
     DatastoreInfo,
     DatastoreSummary,
 )
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 class DatastoreGroup(BaseGroup):
@@ -51,7 +52,7 @@ class DatastoreGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url(parts=[name])
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="DatastoreGroup.get")
@@ -73,7 +74,7 @@ class DatastoreGroup(BaseGroup):
         """
         client = self.client
         url = self.compose_url()
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(resp.status_code, resp.content, url, context="DatastoreGroup.list")

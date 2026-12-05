@@ -14,11 +14,13 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Callable, Optional, TYPE_CHECKING
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 import os
 import time
 import logging
+
+from urllib.parse import quote
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -31,6 +33,7 @@ from ccai.interfaces.itaskhandle import (
     TaskResult,
     TaskState as IfaceTaskState,
 )
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 if TYPE_CHECKING:
@@ -210,9 +213,19 @@ class VSphereTaskHandle:
         canceller: Optional[Callable[[str], None]] = None,
         sleeper: Optional[Callable[[float], None]] = None,
         clock: Optional[Callable[[], float]] = None,
+        completed_state: Optional[TaskState] = None,
+        resource_id: Optional[str] = None,
+        error: Optional[Any] = None,
     ) -> None:
         """
             Initialise a task handle.
+
+            A handle built with ``completed_state`` describes an
+            operation vCenter finished before it answered (every ``/api``
+            call made without ``vmw-task=true``): it never polls,
+            :meth:`status` and :meth:`wait` answer from the recorded
+            outcome, and :meth:`cancel` is a no-op.  Use
+            :func:`handle_for_synchronous_response` to build one.
 
             :param task_id: vCenter-assigned task identifier.
             :param client: Owning :class:`VSphereClient`; supplies HTTP.
@@ -229,6 +242,13 @@ class VSphereTaskHandle:
                 injected by tests to keep the poll loop deterministic.
             :param clock: Optional override for ``time.monotonic``;
                 injected by tests.
+            :param completed_state: Terminal state of an operation that
+                already completed (``SUCCEEDED`` or ``FAILED``); ``None``
+                for a vCenter task that is polled.
+            :param resource_id: Identifier the completed operation
+                returned (for example the new VM id), if any.
+            :param error: Error payload of a completed operation that
+                failed.
 
             :returns: ``None``
         """
@@ -238,10 +258,33 @@ class VSphereTaskHandle:
         self._canceller = canceller
         self._sleeper = sleeper
         self._clock = clock
+        self._completed_state = completed_state
+        self._resource_id = resource_id
         self._last_observed_state: Optional[TaskState] = None
         self._last_info: Optional[TaskInfo] = None
         self._transition_log_count: int = 0
+
+        if completed_state is not None:
+            self._last_observed_state = completed_state
+            self._last_info = TaskInfo(
+                task_id=task_id,
+                state=completed_state,
+                progress_percent=100,
+                target_id=resource_id,
+                error=error,
+            )
         return
+
+    @property
+    def resource_id(self) -> Optional[str]:
+        """
+            Identifier returned by a completed operation (for example the
+            id of a created or cloned VM), or ``None``.
+
+            :returns: The identifier or ``None``.
+        """
+        rtnval = self._resource_id
+        return rtnval
 
     @property
     def transition_log_count(self) -> int:
@@ -282,6 +325,10 @@ class VSphereTaskHandle:
 
             :returns: A freshly observed :class:`TaskInfo`.
         """
+        if self._completed_state is not None:
+            rtnval = self._last_info
+            return rtnval
+
         payload = self._fetch_status(aspects=aspects)
         info = _parse_task_info(task_id=self._task_id, payload=payload)
         self._last_observed_state = info.state
@@ -306,6 +353,10 @@ class VSphereTaskHandle:
             :raises: VSphereTaskFailedError, VSphereTaskTimeoutError,
                 SemanticError
         """
+        if self._completed_state is not None:
+            rtnval = self._completed_result()
+            return rtnval
+
         interval = aspects.completion_interval
         timeout = aspects.completion_timeout
 
@@ -418,7 +469,8 @@ class VSphereTaskHandle:
 
             :returns: ``None``
 
-            :raises: VSphereTaskNotCancellableError
+            :raises: VSphereTaskNotCancellableError, the typed HTTP error
+                for any other non-2xx answer
         """
         if self._last_observed_state is not None:
             if self._last_observed_state in TERMINAL_STATES:
@@ -427,9 +479,11 @@ class VSphereTaskHandle:
         canceller = self._canceller
         if canceller is None:
             client = self._client
-            cancel_leaf = "{}/{}?action=cancel".format(self.TASK_LEAF, self._task_id)
+            cancel_leaf = "{}/{}?action=cancel".format(
+                self.TASK_LEAF, quote(str(self._task_id), safe=""),
+            )
             cancel_url = client.build_url(leaf=cancel_leaf)
-            session = client.ensure_session(aspects=aspects)
+            session = ReauthenticatingSession(client=client, aspects=aspects)
             resp = session.post(cancel_url, timeout=aspects.completion_timeout)
             status_code = resp.status_code
             if status_code == 400 or status_code == 405:
@@ -440,10 +494,46 @@ class VSphereTaskHandle:
                 ]
                 err_msg = os.linesep.join(err_msg_lines)
                 raise VSphereTaskNotCancellableError(err_msg)
+            if status_code < 200 or status_code >= 300:
+                raise_for_http_status(
+                    status_code, resp.content, cancel_url,
+                    context="VSphereTaskHandle.cancel",
+                )
         else:
             canceller(self._task_id)
 
         return None
+
+    def _completed_result(self) -> TaskResult:
+        """
+            Build the result of a handle whose operation already
+            completed.
+
+            :returns: A :class:`TaskResult`; the ``payload`` carries the
+                returned resource id.
+
+            :raises: VSphereTaskFailedError when the operation failed.
+        """
+        info = self._last_info
+        if info.state != TaskState.SUCCEEDED:
+            err_msg_lines = [
+                "VSphere operation completed with a failure.",
+                "OPERATION: {}".format(self._task_id),
+                "STATE: {}".format(info.state.value),
+            ]
+            if info.error is not None:
+                err_msg_lines.append("ERROR: {!r}".format(info.error))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise VSphereTaskFailedError(err_msg, info=info)
+
+        rtnval = TaskResult(
+            task_id=self._task_id,
+            state=_IFACE_STATE_MAP[info.state],
+            progress=info.progress_percent,
+            error=None,
+            payload=self._resource_id,
+        )
+        return rtnval
 
     def _fetch_status(self, *, aspects: "AspectsVSphere") -> dict:
         """
@@ -459,9 +549,11 @@ class VSphereTaskHandle:
             return rtnval
 
         client = self._client
-        status_leaf = "{}/{}".format(self.TASK_LEAF, self._task_id)
+        status_leaf = "{}/{}".format(
+            self.TASK_LEAF, quote(str(self._task_id), safe=""),
+        )
         status_url = client.build_url(leaf=status_leaf)
-        session = client.ensure_session(aspects=aspects)
+        session = ReauthenticatingSession(client=client, aspects=aspects)
         resp = session.get(status_url, timeout=aspects.completion_timeout)
         if resp.status_code != HTTPStatus.OK:
             raise_for_http_status(
@@ -469,3 +561,63 @@ class VSphereTaskHandle:
                 context="VSphereTaskHandle._fetch_status")
         rtnval = resp.json()
         return rtnval
+
+
+def handle_for_synchronous_response(
+    *,
+    client: "VSphereClient",
+    resp: Any,
+) -> VSphereTaskHandle:
+    """
+        Build the handle returned by an operation that vCenter completes
+        before answering.  The ``/api`` operations of this package are
+        called without ``vmw-task=true``, so their answer is the outcome,
+        not a task id: ``204`` with no body (power, disk detach), the new
+        resource id as a JSON string (VM create/clone, disk attach), or a
+        DeploymentResult (library-item deploy).  The handle never polls
+        ``/api/cis/tasks``.
+
+        :param client: The owning :class:`VSphereClient`.
+        :param resp: The successful response.
+
+        :returns: A completed :class:`VSphereTaskHandle`.  Its
+            :meth:`task_id` and :attr:`resource_id` carry the returned
+            identifier (``""`` / ``None`` when there is none); a
+            DeploymentResult with ``succeeded`` false gives a ``FAILED``
+            handle whose :meth:`wait` raises.
+    """
+    body = None
+    if resp.status_code != HTTPStatus.NO_CONTENT:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+
+    resource_id: Optional[str] = None
+    completed_state = TaskState.SUCCEEDED
+    error = None
+
+    if isinstance(body, str):
+        resource_id = body
+    elif isinstance(body, dict):
+        if isinstance(body.get("value"), str):
+            resource_id = body["value"]
+        elif "succeeded" in body:
+            raw_resource = body.get("resource_id")
+            if isinstance(raw_resource, dict):
+                raw_resource = raw_resource.get("id")
+            if isinstance(raw_resource, str):
+                resource_id = raw_resource
+            if body.get("succeeded") is False:
+                completed_state = TaskState.FAILED
+                error = body.get("error")
+
+    task_id = "" if resource_id is None else resource_id
+    rtnval = VSphereTaskHandle(
+        task_id=task_id,
+        client=client,
+        completed_state=completed_state,
+        resource_id=resource_id,
+        error=error,
+    )
+    return rtnval

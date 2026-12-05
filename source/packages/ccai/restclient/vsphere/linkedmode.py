@@ -30,6 +30,7 @@ from ccai.restclient.vsphere.aspectsvsphere import (
     DEFAULT_VSPHERE_ASPECTS,
 )
 from ccai.restclient.vsphere.model.linkedvcenter import LinkedVCenterRecord
+from ccai.restclient.vsphere.reauthenticatingsession import ReauthenticatingSession
 
 
 if TYPE_CHECKING:
@@ -58,7 +59,7 @@ def list_linked_vcenters(
         :returns: List of :class:`LinkedVCenterRecord`.
     """
     url = client.build_url(leaf=HVC_LINKS_LEAF)
-    session = client.ensure_session(aspects=aspects)
+    session = ReauthenticatingSession(client=client, aspects=aspects)
     resp = session.get(url, timeout=aspects.completion_timeout)
 
     if resp.status_code == HTTPStatus.NOT_FOUND:
@@ -109,7 +110,8 @@ def build_scoped_client(
         target uuid matches the local vCenter (``is_local=True``) the
         same client instance is returned; for a peer, a new
         :class:`VSphereClient` is constructed against the peer
-        hostname and the same credentials.  Tests inject the resolved
+        hostname with the same credentials, port, scheme, default
+        headers, TLS verification and default aspects.  Tests inject the resolved
         ``linked`` list to bypass HTTP.
 
         :param client: Originating client.
@@ -149,10 +151,17 @@ def build_scoped_client(
     # ``vsphereclient`` and this helper.
     from ccai.restclient.vsphere.vsphereclient import VSphereClient
 
+    # The peer is reached the way the originating client reaches its
+    # vCenter: same port, scheme, default headers, TLS posture and
+    # default aspects.
     rtnval = VSphereClient(
         host=selected.hostname,
         credential=client._credential,
+        port=client._port,
+        scheme=client._scheme,
+        headers=dict(client._headers),
         verify_certificate=client._verify_certificate,
+        aspects=client._aspects,
     )
     return rtnval
 
