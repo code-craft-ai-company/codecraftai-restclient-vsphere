@@ -15,6 +15,7 @@ Highlights
 - Content Library deploy (``ContentGroup.deploy_ovf_item``), OVF deploy from URL or local file (``OvfGroup.deploy_from_url`` / ``deploy_from_local_ovf``), and guest customization (Linux cloud-init + Windows sysprep renderers).
 - VM lifecycle waiters: ``wait_for_power_state``, ``wait_for_tools_ready``, ``wait_for_ip_address``.
 - Inventory helpers: ``find_vm_by_name``, ``find_vm_by_tag``, ``find_datastore_with_free_gb``, ``pick_least_loaded_host`` — with total tie-breaking ordering and hypothesis property-tested selection determinism.
+- Tagging: ``TaggingGroup.ensure_category`` / ``ensure_tag`` (idempotent find-or-create; a create that loses a race with ``ALREADY_EXISTS`` re-reads and returns the existing id), ``find_tag``, ``delete_tag``, ``attach_tag`` / ``detach_tag`` and the ``list_attached_*`` reverse lookups.
 - Events stream (``EventsGroup.stream`` with backpressure + dropped-event counting) and linked-mode helpers (``linked_vcenters``, ``for_vcenter``).
 
 Repository Structure
